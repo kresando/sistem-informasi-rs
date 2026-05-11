@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+:root {
+  --background: #f3f0e8;
+  --foreground: #17201b;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+}
+
+.field-label {
+  @apply mb-2 block text-xs font-bold uppercase tracking-[0.2em] text-[#627568];
+}
+
+.field {
+  @apply w-full rounded-2xl border border-[#1c2f25]/10 bg-white px-4 py-3 text-sm text-[#17201b] outline-none transition placeholder:text-[#7d8d82] focus:border-[#2b5d3e] focus:ring-4 focus:ring-[#b8f3ce]/50;
+}
+
+.primary-button {
+  @apply rounded-2xl bg-[#122118] px-5 py-3 text-sm font-black text-white transition hover:-translate-y-0.5 hover:bg-[#244532];
+}
+
+.secondary-button {
+  @apply w-full rounded-2xl border border-[#1c2f25]/15 bg-white px-5 py-3 text-sm font-black text-[#17201b] transition hover:-translate-y-0.5 hover:bg-[#edf7ef];
+}
