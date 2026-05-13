@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"sik/backend/internal/domain"
+	"sik/backend/internal/usecase"
 
 	_ "modernc.org/sqlite"
 )
@@ -370,4 +371,16 @@ func (store *Store) Dashboard(ctx context.Context) (domain.DashboardSummary, err
 
 	err = store.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(i.total - COALESCE((SELECT SUM(amount) FROM payments WHERE invoice_id = i.id), 0)), 0) FROM invoices i WHERE i.status IN ('unpaid', 'partial')`).Scan(&summary.OutstandingAmount)
 	return summary, err
+}
+
+func (store *Store) CreateXenditPaymentRequest(context.Context, domain.XenditPaymentRequest) (domain.XenditPaymentRequest, error) {
+	return domain.XenditPaymentRequest{}, errors.New("xendit payment requests require postgres repository")
+}
+
+func (store *Store) FindXenditPaymentRequestByInvoiceID(context.Context, int64) (domain.XenditPaymentRequest, error) {
+	return domain.XenditPaymentRequest{}, domain.ErrNotFound
+}
+
+func (store *Store) ApplyXenditPaidCallback(context.Context, usecase.XenditInvoiceCallbackInput) (domain.Payment, error) {
+	return domain.Payment{}, errors.New("xendit callbacks require postgres repository")
 }

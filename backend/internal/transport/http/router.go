@@ -2,11 +2,15 @@ package httptransport
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
+	"sik/backend/internal/auth"
 	"sik/backend/internal/domain"
 	"sik/backend/internal/usecase"
 )
@@ -25,14 +29,41 @@ type BillingUsecase interface {
 	FindInvoiceByID(context.Context, int64) (domain.Invoice, error)
 	CreateInvoice(context.Context, usecase.CreateInvoiceInput) (domain.Invoice, error)
 	RecordPayment(context.Context, int64, usecase.RecordPaymentInput) (domain.Payment, error)
+	CreatePaymentLink(context.Context, int64) (domain.XenditPaymentRequest, error)
+	HandleXenditInvoiceCallback(context.Context, usecase.XenditInvoiceCallbackInput) (domain.Payment, error)
 }
 
-func NewRouter(healthChecker HealthChecker, billingUsecase BillingUsecase) http.Handler {
+type RouterOption func(*routerConfig)
+
+type routerConfig struct {
+	authValidator      auth.TokenValidator
+	xenditWebhookToken string
+}
+
+func WithAuthValidator(validator auth.TokenValidator) RouterOption {
+	return func(config *routerConfig) {
+		config.authValidator = validator
+	}
+}
+
+func WithXenditWebhookToken(token string) RouterOption {
+	return func(config *routerConfig) {
+		config.xenditWebhookToken = token
+	}
+}
+
+func NewRouter(healthChecker HealthChecker, billingUsecase BillingUsecase, options ...RouterOption) http.Handler {
+	var config routerConfig
+	for _, option := range options {
+		option(&config)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", healthHandler(healthChecker))
 
 	if billingUsecase != nil {
-		registerBillingRoutes(mux, billingUsecase)
+		registerBillingRoutes(mux, billingUsecase, config.authValidator)
+		mux.HandleFunc("POST /webhooks/xendit", xenditWebhookHandler(billingUsecase, config.xenditWebhookToken))
 	}
 
 	return mux
@@ -49,17 +80,46 @@ func healthHandler(healthChecker HealthChecker) http.HandlerFunc {
 	}
 }
 
-func registerBillingRoutes(mux *http.ServeMux, billingUsecase BillingUsecase) {
-	mux.HandleFunc("GET /dashboard", dashboardHandler(billingUsecase))
-	mux.HandleFunc("GET /patients", listPatientsHandler(billingUsecase))
-	mux.HandleFunc("POST /patients", createPatientHandler(billingUsecase))
-	mux.HandleFunc("GET /services", listServicesHandler(billingUsecase))
-	mux.HandleFunc("POST /services", createServiceHandler(billingUsecase))
-	mux.HandleFunc("GET /invoices", listInvoicesHandler(billingUsecase))
-	mux.HandleFunc("POST /invoices", createInvoiceHandler(billingUsecase))
-	mux.HandleFunc("GET /invoices/{id}", invoiceDetailHandler(billingUsecase))
-	mux.HandleFunc("POST /invoices/{id}/payments", recordPaymentHandler(billingUsecase))
+func registerBillingRoutes(mux *http.ServeMux, billingUsecase BillingUsecase, validator auth.TokenValidator) {
+	handle := func(pattern string, handler http.HandlerFunc) {
+		if validator != nil {
+			handler = requireAuth(validator, handler)
+		}
+		mux.HandleFunc(pattern, handler)
+	}
+
+	handle("GET /dashboard", dashboardHandler(billingUsecase))
+	handle("GET /patients", listPatientsHandler(billingUsecase))
+	handle("POST /patients", createPatientHandler(billingUsecase))
+	handle("GET /services", listServicesHandler(billingUsecase))
+	handle("POST /services", createServiceHandler(billingUsecase))
+	handle("GET /invoices", listInvoicesHandler(billingUsecase))
+	handle("POST /invoices", createInvoiceHandler(billingUsecase))
+	handle("GET /invoices/{id}", invoiceDetailHandler(billingUsecase))
+	handle("POST /invoices/{id}/payments", recordPaymentHandler(billingUsecase))
+	handle("POST /invoices/{id}/xendit-payment", createPaymentLinkHandler(billingUsecase))
 }
+
+func requireAuth(validator auth.TokenValidator, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if token == "" || token == r.Header.Get("Authorization") {
+			respondError(w, http.StatusUnauthorized, "missing bearer token")
+			return
+		}
+
+		principal, err := validator.VerifyAccessToken(r.Context(), token)
+		if err != nil {
+			respondError(w, http.StatusUnauthorized, "invalid bearer token")
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), principalContextKey{}, principal)
+		next(w, r.WithContext(ctx))
+	}
+}
+
+type principalContextKey struct{}
 
 func dashboardHandler(billingUsecase BillingUsecase) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +218,45 @@ func recordPaymentHandler(billingUsecase BillingUsecase) http.HandlerFunc {
 	}
 }
 
+func createPaymentLinkHandler(billingUsecase BillingUsecase) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+
+		paymentRequest, err := billingUsecase.CreatePaymentLink(r.Context(), id)
+		respondCreated(w, paymentRequest, err)
+	}
+}
+
+func xenditWebhookHandler(billingUsecase BillingUsecase, callbackToken string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if callbackToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CALLBACK-TOKEN")), []byte(callbackToken)) != 1 {
+			respondError(w, http.StatusUnauthorized, "invalid xendit callback token")
+			return
+		}
+
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			respondError(w, http.StatusBadRequest, "invalid xendit payload")
+			return
+		}
+
+		var input usecase.XenditInvoiceCallbackInput
+		if len(body) > 0 {
+			if err := json.Unmarshal(body, &input); err != nil {
+				respondError(w, http.StatusBadRequest, "invalid xendit payload")
+				return
+			}
+		}
+		input.RawPayload = body
+
+		payment, err := billingUsecase.HandleXenditInvoiceCallback(r.Context(), input)
+		respond(w, payment, err)
+	}
+}
+
 func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -172,6 +271,9 @@ func respond(w http.ResponseWriter, payload any, err error) {
 		status := http.StatusInternalServerError
 		if errors.Is(err, domain.ErrNotFound) {
 			status = http.StatusNotFound
+		}
+		if errors.Is(err, domain.ErrConflict) {
+			status = http.StatusConflict
 		}
 		respondError(w, status, err.Error())
 		return

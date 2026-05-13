@@ -7,8 +7,12 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/joho/godotenv"
+
+	"sik/backend/internal/auth"
 	"sik/backend/internal/config"
-	"sik/backend/internal/repository/sqlite"
+	xenditpayment "sik/backend/internal/payment/xendit"
+	"sik/backend/internal/repository/postgres"
 	httptransport "sik/backend/internal/transport/http"
 	"sik/backend/internal/usecase"
 )
@@ -16,19 +20,31 @@ import (
 const serviceName = "sik-backend"
 
 func main() {
+	_ = godotenv.Load()
+
+	ctx := context.Background()
 	cfg := config.Load()
-	store, err := sqlite.Open(context.Background(), cfg.DatabaseURL)
+	store, err := postgres.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer store.Close()
 
+	validator, err := auth.NewSupabaseValidator(ctx, cfg.SupabaseJWTIssuer, cfg.SupabaseJWTAudience)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	healthService := usecase.NewHealthService(serviceName)
-	billingService := usecase.NewBillingService(store)
+	billingOptions := make([]usecase.BillingServiceOption, 0, 1)
+	if cfg.XenditSecretKey != "" {
+		billingOptions = append(billingOptions, usecase.WithPaymentGateway(xenditpayment.NewClient(cfg.XenditSecretKey), cfg.AppBaseURL))
+	}
+	billingService := usecase.NewBillingService(store, billingOptions...)
 
 	server := &http.Server{
 		Addr:              cfg.Address(),
-		Handler:           httptransport.NewRouter(healthService, billingService),
+		Handler:           httptransport.NewRouter(healthService, billingService, httptransport.WithAuthValidator(validator), httptransport.WithXenditWebhookToken(cfg.XenditWebhookToken)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

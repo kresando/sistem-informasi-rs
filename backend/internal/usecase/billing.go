@@ -2,11 +2,14 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"sik/backend/internal/domain"
 )
+
+var ErrPaymentGatewayNotConfigured = errors.New("payment gateway is not configured")
 
 type BillingRepository interface {
 	ListPatients(context.Context) ([]domain.Patient, error)
@@ -20,10 +23,28 @@ type BillingRepository interface {
 	FindInvoiceByID(context.Context, int64) (domain.Invoice, error)
 	AddPayment(context.Context, int64, domain.Payment, domain.InvoiceStatus) (domain.Payment, error)
 	Dashboard(context.Context) (domain.DashboardSummary, error)
+	CreateXenditPaymentRequest(context.Context, domain.XenditPaymentRequest) (domain.XenditPaymentRequest, error)
+	FindXenditPaymentRequestByInvoiceID(context.Context, int64) (domain.XenditPaymentRequest, error)
+	ApplyXenditPaidCallback(context.Context, XenditInvoiceCallbackInput) (domain.Payment, error)
+}
+
+type PaymentGateway interface {
+	CreateInvoice(context.Context, XenditInvoiceRequest) (XenditInvoiceResponse, error)
 }
 
 type BillingService struct {
 	repository BillingRepository
+	gateway    PaymentGateway
+	appBaseURL string
+}
+
+type BillingServiceOption func(*BillingService)
+
+func WithPaymentGateway(gateway PaymentGateway, appBaseURL string) BillingServiceOption {
+	return func(service *BillingService) {
+		service.gateway = gateway
+		service.appBaseURL = appBaseURL
+	}
 }
 
 type CreateInvoiceInput struct {
@@ -42,8 +63,43 @@ type RecordPaymentInput struct {
 	Reference string
 }
 
-func NewBillingService(repository BillingRepository) *BillingService {
-	return &BillingService{repository: repository}
+type XenditInvoiceRequest struct {
+	ExternalID         string
+	Amount             int64
+	Description        string
+	SuccessRedirectURL string
+	FailureRedirectURL string
+}
+
+type XenditInvoiceResponse struct {
+	ID         string
+	InvoiceURL string
+	Status     string
+	Currency   string
+}
+
+type XenditInvoiceCallbackInput struct {
+	ID             string `json:"id"`
+	ExternalID     string `json:"external_id"`
+	Status         string `json:"status"`
+	Amount         int64  `json:"amount"`
+	PaidAmount     int64  `json:"paid_amount"`
+	PaidAt         string `json:"paid_at"`
+	PaymentMethod  string `json:"payment_method"`
+	PaymentChannel string `json:"payment_channel"`
+	Currency       string `json:"currency"`
+	RawPayload     []byte `json:"-"`
+}
+
+func NewBillingService(repository BillingRepository, options ...BillingServiceOption) *BillingService {
+	service := &BillingService{
+		repository: repository,
+		appBaseURL: "http://localhost:3000",
+	}
+	for _, option := range options {
+		option(service)
+	}
+	return service
 }
 
 func (service *BillingService) Dashboard(ctx context.Context) (domain.DashboardSummary, error) {
@@ -130,4 +186,67 @@ func (service *BillingService) RecordPayment(ctx context.Context, invoiceID int6
 	}
 
 	return service.repository.AddPayment(ctx, invoiceID, payment, status)
+}
+
+func (service *BillingService) CreatePaymentLink(ctx context.Context, invoiceID int64) (domain.XenditPaymentRequest, error) {
+	existing, err := service.repository.FindXenditPaymentRequestByInvoiceID(ctx, invoiceID)
+	if err == nil && existing.InvoiceURL != "" {
+		return existing, nil
+	}
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return domain.XenditPaymentRequest{}, err
+	}
+
+	if service.gateway == nil {
+		return domain.XenditPaymentRequest{}, ErrPaymentGatewayNotConfigured
+	}
+
+	invoice, err := service.repository.FindInvoiceByID(ctx, invoiceID)
+	if err != nil {
+		return domain.XenditPaymentRequest{}, err
+	}
+
+	outstanding := invoice.Total - invoice.Paid
+	if outstanding <= 0 {
+		return domain.XenditPaymentRequest{}, errors.New("invoice is already paid")
+	}
+
+	response, err := service.gateway.CreateInvoice(ctx, XenditInvoiceRequest{
+		ExternalID:         invoice.Number,
+		Amount:             outstanding,
+		Description:        fmt.Sprintf("Pembayaran invoice %s", invoice.Number),
+		SuccessRedirectURL: fmt.Sprintf("%s?invoice=%d&payment=success", service.appBaseURL, invoice.ID),
+		FailureRedirectURL: fmt.Sprintf("%s?invoice=%d&payment=failed", service.appBaseURL, invoice.ID),
+	})
+	if err != nil {
+		return domain.XenditPaymentRequest{}, err
+	}
+
+	currency := response.Currency
+	if currency == "" {
+		currency = "IDR"
+	}
+	status := response.Status
+	if status == "" {
+		status = "PENDING"
+	}
+
+	return service.repository.CreateXenditPaymentRequest(ctx, domain.XenditPaymentRequest{
+		InvoiceID:       invoice.ID,
+		ExternalID:      invoice.Number,
+		XenditInvoiceID: response.ID,
+		InvoiceURL:      response.InvoiceURL,
+		Status:          status,
+		Amount:          outstanding,
+		Currency:        currency,
+	})
+}
+
+func (service *BillingService) HandleXenditInvoiceCallback(ctx context.Context, input XenditInvoiceCallbackInput) (domain.Payment, error) {
+	switch input.Status {
+	case "PAID", "SETTLED":
+		return service.repository.ApplyXenditPaidCallback(ctx, input)
+	default:
+		return domain.Payment{}, nil
+	}
 }

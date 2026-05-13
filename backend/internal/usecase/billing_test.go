@@ -88,6 +88,23 @@ func (repo *billingRepositoryStub) Dashboard(context.Context) (domain.DashboardS
 	return domain.DashboardSummary{}, nil
 }
 
+func (repo *billingRepositoryStub) CreateXenditPaymentRequest(_ context.Context, request domain.XenditPaymentRequest) (domain.XenditPaymentRequest, error) {
+	request.ID = 1
+	return request, nil
+}
+
+func (repo *billingRepositoryStub) FindXenditPaymentRequestByInvoiceID(context.Context, int64) (domain.XenditPaymentRequest, error) {
+	return domain.XenditPaymentRequest{}, domain.ErrNotFound
+}
+
+func (repo *billingRepositoryStub) ApplyXenditPaidCallback(_ context.Context, input usecase.XenditInvoiceCallbackInput) (domain.Payment, error) {
+	return domain.Payment{
+		Method:    domain.PaymentMethodXendit,
+		Amount:    input.PaidAmount,
+		Reference: input.ID,
+	}, nil
+}
+
 func TestBillingServiceCreateInvoiceCalculatesTotals(t *testing.T) {
 	repo := &billingRepositoryStub{
 		patients: []domain.Patient{{ID: 10, Name: "Siti Aminah"}},

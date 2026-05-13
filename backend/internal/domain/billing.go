@@ -3,6 +3,7 @@ package domain
 import "errors"
 
 var ErrNotFound = errors.New("resource not found")
+var ErrConflict = errors.New("resource conflict")
 
 type InvoiceStatus string
 
@@ -21,6 +22,7 @@ const (
 	PaymentMethodBank      PaymentMethod = "bank_transfer"
 	PaymentMethodEWallet   PaymentMethod = "e_wallet"
 	PaymentMethodInsurance PaymentMethod = "insurance"
+	PaymentMethodXendit    PaymentMethod = "xendit"
 )
 
 type Patient struct {
@@ -52,12 +54,13 @@ type InvoiceItem struct {
 }
 
 type Payment struct {
-	ID        int64         `json:"id"`
-	InvoiceID int64         `json:"invoiceId"`
-	Method    PaymentMethod `json:"method"`
-	Amount    int64         `json:"amount"`
-	PaidAt    string        `json:"paidAt"`
-	Reference string        `json:"reference"`
+	ID                     int64         `json:"id"`
+	InvoiceID              int64         `json:"invoiceId"`
+	XenditPaymentRequestID int64         `json:"xenditPaymentRequestId,omitempty"`
+	Method                 PaymentMethod `json:"method"`
+	Amount                 int64         `json:"amount"`
+	PaidAt                 string        `json:"paidAt"`
+	Reference              string        `json:"reference"`
 }
 
 type Invoice struct {
@@ -80,4 +83,19 @@ type DashboardSummary struct {
 	PartialInvoices   int64 `json:"partialInvoices"`
 	RevenueToday      int64 `json:"revenueToday"`
 	OutstandingAmount int64 `json:"outstandingAmount"`
+}
+
+type XenditPaymentRequest struct {
+	ID              int64  `json:"id"`
+	InvoiceID       int64  `json:"invoiceId"`
+	ExternalID      string `json:"externalId"`
+	XenditInvoiceID string `json:"xenditInvoiceId"`
+	InvoiceURL      string `json:"invoiceUrl"`
+	Status          string `json:"status"`
+	Amount          int64  `json:"amount"`
+	Currency        string `json:"currency"`
+	PaidAmount      int64  `json:"paidAmount"`
+	PaymentChannel  string `json:"paymentChannel"`
+	CreatedAt       string `json:"createdAt"`
+	PaidAt          string `json:"paidAt,omitempty"`
 }

@@ -1,8 +1,9 @@
 "use client";
 
 import type { CSSProperties, Dispatch, FormEvent, SetStateAction } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Image from "next/image";
+import { useRouter } from "next/navigation";
 import {
   ActivityIcon,
   AlertCircleIcon,
@@ -20,6 +21,7 @@ import {
   LogOutIcon,
   MoonIcon,
   PlusIcon,
+  PrinterIcon,
   ReceiptTextIcon,
   SettingsIcon,
   ShieldCheckIcon,
@@ -106,6 +108,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
+import { createSupabaseClient } from "@/lib/supabase/client";
 
 type DashboardSummary = {
   totalInvoices: number;
@@ -192,10 +195,27 @@ type InvoiceItem = {
 
 type Payment = {
   id: number;
+  invoiceId?: number;
+  xenditPaymentRequestId?: number;
   method: string;
   amount: number;
   paidAt: string;
   reference: string;
+};
+
+type XenditPaymentRequest = {
+  id: number;
+  invoiceId: number;
+  externalId: string;
+  xenditInvoiceId: string;
+  invoiceUrl: string;
+  status: string;
+  amount: number;
+  currency: string;
+  paidAmount: number;
+  paymentChannel: string;
+  createdAt: string;
+  paidAt?: string;
 };
 
 type Invoice = {
@@ -259,6 +279,7 @@ const paymentMethodLabel: Record<string, string> = {
   bank_transfer: "Transfer bank",
   e_wallet: "E-wallet",
   insurance: "Asuransi",
+  xendit: "Xendit",
 };
 
 const revenueChartConfig = {
@@ -330,17 +351,34 @@ const operator = {
   initials: "KR",
 };
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
+type OperatorProfile = typeof operator;
+
+type ApiInit = RequestInit & {
+  accessToken?: string;
+};
+
+async function api<T>(path: string, init?: ApiInit): Promise<T> {
+  const { accessToken, headers, ...requestInit } = init ?? {};
   const response = await fetch(path, {
-    ...init,
+    ...requestInit,
     headers: {
       "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
+      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      ...(headers ?? {}),
     },
   });
 
   if (!response.ok) {
-    throw new Error(`Request failed with status ${response.status}`);
+    let message = `Request failed with status ${response.status}`;
+    try {
+      const payload = (await response.json()) as { error?: string };
+      if (payload?.error) {
+        message = payload.error;
+      }
+    } catch {
+      // keep default message when response body is not JSON
+    }
+    throw new Error(message);
   }
 
   return response.json() as Promise<T>;
@@ -474,15 +512,19 @@ function buildInvoiceStatusData(
 }
 
 export function BillingDashboard() {
+  const router = useRouter();
+  const supabase = useMemo(() => createSupabaseClient(), []);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [patients, setPatients] = useState<Patient[]>([]);
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [selectedInvoice, setSelectedInvoice] = useState<Invoice | null>(null);
   const [loading, setLoading] = useState(true);
-  const [, setMessage] = useState("Memuat data billing...");
+  const [message, setMessage] = useState("Memuat data billing...");
   const [todayLabel, setTodayLabel] = useState("Hari ini");
   const [activeMenu, setActiveMenu] = useState<ActiveMenu>("dashboard");
+  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [operatorProfile, setOperatorProfile] = useState(operator);
   const [patientForm, setPatientForm] = useState({
     medicalRecordNumber: "",
     name: "",
@@ -504,14 +546,19 @@ export function BillingDashboard() {
   const [paymentAmount, setPaymentAmount] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("cash");
 
-  const loadData = async () => {
+  const loadData = useCallback(async (token: string) => {
+    if (!token) {
+      setLoading(false);
+      return;
+    }
+
     try {
       const [dashboardData, patientData, serviceData, invoiceData] =
         await Promise.all([
-          api<DashboardSummary>("/api/dashboard"),
-          api<Patient[]>("/api/patients"),
-          api<ServiceItem[]>("/api/services"),
-          api<Invoice[]>("/api/invoices"),
+          api<DashboardSummary>("/api/dashboard", { accessToken: token }),
+          api<Patient[]>("/api/patients", { accessToken: token }),
+          api<ServiceItem[]>("/api/services", { accessToken: token }),
+          api<Invoice[]>("/api/invoices", { accessToken: token }),
         ]);
 
       setSummary(dashboardData);
@@ -524,7 +571,7 @@ export function BillingDashboard() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -535,11 +582,42 @@ export function BillingDashboard() {
           year: "numeric",
         }).format(new Date()),
       );
-      void loadData();
+      void supabase.auth.getSession().then(({ data }) => {
+        const session = data.session;
+        if (!session) {
+          router.replace("/login");
+          return;
+        }
+
+        setAccessToken(session.access_token);
+        const displayName =
+          session.user.user_metadata.full_name ??
+          session.user.user_metadata.name ??
+          session.user.email ??
+          operator.name;
+        setOperatorProfile({
+          name: displayName,
+          role: "Super Admin",
+          initials: getInitials(displayName) || operator.initials,
+        });
+        void loadData(session.access_token);
+      });
     }, 0);
 
-    return () => window.clearTimeout(timer);
-  }, []);
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setAccessToken(session?.access_token ?? null);
+      if (!session) {
+        router.replace("/login");
+      }
+    });
+
+    return () => {
+      window.clearTimeout(timer);
+      subscription.unsubscribe();
+    };
+  }, [loadData, router, supabase]);
 
   const invoicePreviewTotal = useMemo(() => {
     return invoiceItems.reduce((total, item) => {
@@ -550,96 +628,165 @@ export function BillingDashboard() {
 
   const recentInvoices = invoices.slice(0, 5);
   const outstandingInvoices = invoices.filter(
-    (invoice) => invoice.status === "unpaid" || invoice.status === "partial",
+    (invoice) =>
+      invoice.status !== "canceled" && Math.max(invoice.total - invoice.paid, 0) > 0,
   );
   const activeNavItem =
     navItems.find((item) => item.id === activeMenu) ?? navItems[0];
 
   const handleCreatePatient = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    await api<Patient>("/api/patients", {
-      method: "POST",
-      body: JSON.stringify(patientForm),
-    });
-    setPatientForm({
-      medicalRecordNumber: "",
-      name: "",
-      gender: "Perempuan",
-      birthDate: "",
-      phone: "",
-      address: "",
-    });
-    await loadData();
+    if (!accessToken) {
+      return;
+    }
+    try {
+      await api<Patient>("/api/patients", {
+        accessToken,
+        method: "POST",
+        body: JSON.stringify(patientForm),
+      });
+      setPatientForm({
+        medicalRecordNumber: "",
+        name: "",
+        gender: "Perempuan",
+        birthDate: "",
+        phone: "",
+        address: "",
+      });
+      await loadData(accessToken);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Gagal menyimpan pasien.");
+    }
   };
 
   const handleCreateService = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    await api<ServiceItem>("/api/services", {
-      method: "POST",
-      body: JSON.stringify({
-        ...serviceForm,
-        price: Number(serviceForm.price),
-      }),
-    });
-    setServiceForm({
-      code: "",
-      name: "",
-      category: "Konsultasi",
-      price: "",
-    });
-    await loadData();
+    if (!accessToken) {
+      return;
+    }
+    try {
+      await api<ServiceItem>("/api/services", {
+        accessToken,
+        method: "POST",
+        body: JSON.stringify({
+          ...serviceForm,
+          price: Number(serviceForm.price),
+        }),
+      });
+      setServiceForm({
+        code: "",
+        name: "",
+        category: "Konsultasi",
+        price: "",
+      });
+      await loadData(accessToken);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Gagal menyimpan layanan.");
+    }
   };
 
   const handleCreateInvoice = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!accessToken) {
+      return;
+    }
     const cleanItems = invoiceItems.filter((item) => item.serviceId > 0);
     if (!invoicePatientId || cleanItems.length === 0) {
       setMessage("Pilih pasien dan minimal satu layanan.");
       return;
     }
 
-    const invoice = await api<Invoice>("/api/invoices", {
-      method: "POST",
-      body: JSON.stringify({
-        patientId: Number(invoicePatientId),
-        items: cleanItems,
-      }),
-    });
+    try {
+      const invoice = await api<Invoice>("/api/invoices", {
+        accessToken,
+        method: "POST",
+        body: JSON.stringify({
+          patientId: Number(invoicePatientId),
+          items: cleanItems,
+        }),
+      });
 
-    setSelectedInvoice(invoice);
-    setInvoicePatientId("");
-    setInvoiceItems([{ serviceId: 0, quantity: 1 }]);
-    await loadData();
+      setSelectedInvoice(invoice);
+      setInvoicePatientId("");
+      setInvoiceItems([{ serviceId: 0, quantity: 1 }]);
+      setMessage("Invoice berhasil dibuat.");
+      await loadData(accessToken);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Gagal membuat invoice.");
+    }
   };
 
   const handleSelectInvoice = async (invoiceId: number) => {
-    const invoice = await api<Invoice>(`/api/invoices/${invoiceId}`);
-    setSelectedInvoice(invoice);
-    setPaymentAmount(String(Math.max(invoice.total - invoice.paid, 0)));
+    if (!accessToken) {
+      return;
+    }
+    try {
+      const invoice = await api<Invoice>(`/api/invoices/${invoiceId}`, {
+        accessToken,
+      });
+      setSelectedInvoice(invoice);
+      setPaymentAmount(String(Math.max(invoice.total - invoice.paid, 0)));
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Gagal memuat detail invoice.");
+    }
   };
 
   const handleRecordPayment = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!selectedInvoice) {
+    if (!selectedInvoice || !accessToken) {
       return;
     }
 
-    const payment = await api<Payment>(
-      `/api/invoices/${selectedInvoice.id}/payments`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          method: paymentMethod,
-          amount: Number(paymentAmount),
-          reference: `PAY-${Date.now()}`,
-        }),
-      },
-    );
+    try {
+      const payment = await api<Payment>(
+        `/api/invoices/${selectedInvoice.id}/payments`,
+        {
+          accessToken,
+          method: "POST",
+          body: JSON.stringify({
+            method: paymentMethod,
+            amount: Number(paymentAmount),
+            reference: `PAY-${Date.now()}`,
+          }),
+        },
+      );
 
-    setMessage(`Pembayaran ${currency.format(payment.amount)} dicatat.`);
-    setPaymentAmount("");
-    await loadData();
-    await handleSelectInvoice(selectedInvoice.id);
+      setMessage(`Pembayaran ${currency.format(payment.amount)} dicatat.`);
+      setPaymentAmount("");
+      await loadData(accessToken);
+      await handleSelectInvoice(selectedInvoice.id);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Gagal mencatat pembayaran.");
+    }
+  };
+
+  const handleCreateXenditPayment = async () => {
+    if (!selectedInvoice || !accessToken) {
+      return;
+    }
+
+    try {
+      const paymentRequest = await api<XenditPaymentRequest>(
+        `/api/invoices/${selectedInvoice.id}/xendit-payment`,
+        {
+          accessToken,
+          method: "POST",
+        },
+      );
+
+      setMessage(`Link Xendit dibuat untuk ${currency.format(paymentRequest.amount)}.`);
+      window.open(paymentRequest.invoiceUrl, "_blank", "noopener,noreferrer");
+      await loadData(accessToken);
+      await handleSelectInvoice(selectedInvoice.id);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Gagal membuat link Xendit.");
+    }
+  };
+
+  const handleLogout = async () => {
+    await supabase.auth.signOut();
+    router.replace("/login");
+    router.refresh();
   };
 
   return (
@@ -696,7 +843,7 @@ export function BillingDashboard() {
           </SidebarGroup>
         </SidebarContent>
         <SidebarFooter className="mt-auto px-2.5 pb-3 pt-3">
-          <AccountPanel />
+          <AccountPanel operator={operatorProfile} onLogout={handleLogout} />
         </SidebarFooter>
       </Sidebar>
 
@@ -731,7 +878,7 @@ export function BillingDashboard() {
             <span className="sr-only">Notifikasi</span>
           </Button>
           <ThemeToggle />
-          <ProfileMenu />
+          <ProfileMenu operator={operatorProfile} onLogout={handleLogout} />
         </header>
 
         <ScrollArea className="h-[calc(100svh-4rem)] overflow-x-hidden">
@@ -739,6 +886,14 @@ export function BillingDashboard() {
             id="dashboard"
             className="mx-auto flex min-w-0 max-w-[1440px] flex-col gap-5 p-4 md:p-6 xl:gap-7 xl:p-8"
           >
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl border border-border/70 bg-card/70 px-4 py-2.5 text-sm text-muted-foreground shadow-sm"
+            >
+              {message}
+            </div>
+
             {activeMenu === "dashboard" && (
               <DashboardOverview
                 summary={summary}
@@ -778,6 +933,7 @@ export function BillingDashboard() {
                 setPaymentAmount={setPaymentAmount}
                 setPaymentMethod={setPaymentMethod}
                 onRecordPayment={handleRecordPayment}
+                onCreateXenditPayment={handleCreateXenditPayment}
                 onSelectInvoice={handleSelectInvoice}
               />
             )}
@@ -1755,6 +1911,7 @@ function PaymentWorkspace({
   setPaymentAmount,
   setPaymentMethod,
   onRecordPayment,
+  onCreateXenditPayment,
   onSelectInvoice,
 }: {
   invoices: Invoice[];
@@ -1765,6 +1922,7 @@ function PaymentWorkspace({
   setPaymentAmount: (value: string) => void;
   setPaymentMethod: (value: string) => void;
   onRecordPayment: (event: FormEvent<HTMLFormElement>) => Promise<void>;
+  onCreateXenditPayment: () => Promise<void>;
   onSelectInvoice: (invoiceId: number) => Promise<void>;
 }) {
   const paidInvoices = invoices.filter((invoice) => invoice.status === "paid");
@@ -1921,6 +2079,7 @@ function PaymentWorkspace({
                 setPaymentAmount={setPaymentAmount}
                 setPaymentMethod={setPaymentMethod}
                 onRecordPayment={onRecordPayment}
+                onCreateXenditPayment={onCreateXenditPayment}
               />
             ) : (
               <EmptyState
@@ -2575,7 +2734,13 @@ function ServicesTableCard({ services }: { services: ServiceItem[] }) {
   );
 }
 
-function AccountPanel() {
+function AccountPanel({
+  operator,
+  onLogout,
+}: {
+  operator: OperatorProfile;
+  onLogout: () => Promise<void>;
+}) {
   return (
     <div className="flex items-center gap-2 px-1 py-1 text-[var(--sidebar-foreground)]">
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -2595,6 +2760,7 @@ function AccountPanel() {
         size="icon-sm"
         className="size-8 shrink-0 rounded-lg text-[var(--sidebar-foreground)] opacity-75 hover:bg-[var(--sidebar-accent)] hover:opacity-100"
         aria-label="Logout"
+        onClick={() => void onLogout()}
       >
         <LogOutIcon aria-hidden="true" />
       </Button>
@@ -2602,7 +2768,13 @@ function AccountPanel() {
   );
 }
 
-function ProfileMenu() {
+function ProfileMenu({
+  operator,
+  onLogout,
+}: {
+  operator: OperatorProfile;
+  onLogout: () => Promise<void>;
+}) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -2655,7 +2827,7 @@ function ProfileMenu() {
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>
-          <DropdownMenuItem variant="destructive">
+          <DropdownMenuItem variant="destructive" onClick={() => void onLogout()}>
             <LogOutIcon aria-hidden="true" />
             Logout
           </DropdownMenuItem>
@@ -2786,6 +2958,154 @@ function EmptyState({
   );
 }
 
+function InvoicePrintSheet({
+  invoice,
+  remaining,
+}: {
+  invoice: Invoice;
+  remaining: number;
+}) {
+  const items = invoice.items ?? [];
+  const payments = invoice.payments ?? [];
+
+  return (
+    <div
+      id="invoice-print-root"
+      aria-hidden="true"
+      className="pointer-events-none fixed -left-[9999px] top-0 box-border w-[210mm] bg-white p-10 text-[11pt] leading-normal text-black"
+    >
+      <header className="border-b-2 border-black pb-4">
+        <p className="text-xs font-semibold uppercase tracking-wide">
+          RS R.D. Kandou — SIK Billing
+        </p>
+        <h1 className="mt-2 text-2xl font-bold">Invoice tagihan</h1>
+        <p className="mt-1 text-sm">{invoice.number}</p>
+      </header>
+
+      <section className="mt-5 grid gap-1 text-sm">
+        <p>
+          <span className="font-semibold">Pasien:</span> {invoice.patientName}
+        </p>
+        <p>
+          <span className="font-semibold">Tanggal:</span>{" "}
+          {formatDateTime(invoice.createdAt)}
+        </p>
+        <p>
+          <span className="font-semibold">Status:</span>{" "}
+          {statusLabel[invoice.status]}
+        </p>
+      </section>
+
+      <section className="mt-6">
+        <h2 className="mb-2 border-b border-black pb-1 text-sm font-bold uppercase">
+          Rincian layanan
+        </h2>
+        {items.length === 0 ? (
+          <p className="text-sm text-neutral-600">Tidak ada rincian layanan.</p>
+        ) : (
+          <table className="w-full border-collapse text-sm">
+            <thead>
+              <tr>
+                <th className="border-b border-black py-2 pr-2 text-left font-semibold">
+                  Layanan
+                </th>
+                <th className="border-b border-black px-2 py-2 text-right font-semibold">
+                  Qty
+                </th>
+                <th className="border-b border-black px-2 py-2 text-right font-semibold">
+                  Harga
+                </th>
+                <th className="border-b border-black py-2 pl-2 text-right font-semibold">
+                  Subtotal
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => (
+                <tr key={item.id}>
+                  <td className="border-b border-neutral-300 py-2 pr-2">
+                    {item.serviceName}
+                  </td>
+                  <td className="border-b border-neutral-300 px-2 py-2 text-right">
+                    {item.quantity}
+                  </td>
+                  <td className="border-b border-neutral-300 px-2 py-2 text-right">
+                    {currency.format(item.unitPrice)}
+                  </td>
+                  <td className="border-b border-neutral-300 py-2 pl-2 text-right font-medium">
+                    {currency.format(item.subtotal)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
+
+      <section className="mt-6 flex justify-end">
+        <div className="min-w-[240px] space-y-1 text-sm">
+          <div className="flex justify-between gap-8 border-b border-neutral-300 py-1">
+            <span>Total tagihan</span>
+            <span className="font-semibold">{currency.format(invoice.total)}</span>
+          </div>
+          <div className="flex justify-between gap-8 border-b border-neutral-300 py-1">
+            <span>Sudah dibayar</span>
+            <span className="font-semibold">{currency.format(invoice.paid)}</span>
+          </div>
+          <div className="flex justify-between gap-8 py-1 font-bold">
+            <span>Sisa</span>
+            <span>{currency.format(remaining)}</span>
+          </div>
+        </div>
+      </section>
+
+      {payments.length > 0 && (
+        <section className="mt-8">
+          <h2 className="mb-2 border-b border-black pb-1 text-sm font-bold uppercase">
+            Riwayat pembayaran
+          </h2>
+          <table className="w-full border-collapse text-sm">
+            <thead>
+              <tr>
+                <th className="border-b border-black py-2 pr-2 text-left font-semibold">
+                  Waktu
+                </th>
+                <th className="border-b border-black px-2 py-2 text-left font-semibold">
+                  Metode
+                </th>
+                <th className="border-b border-black py-2 pl-2 text-right font-semibold">
+                  Jumlah
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {payments.map((payment) => (
+                <tr key={payment.id}>
+                  <td className="border-b border-neutral-300 py-2 pr-2">
+                    {formatDateTime(payment.paidAt)}
+                  </td>
+                  <td className="border-b border-neutral-300 px-2 py-2">
+                    {paymentMethodLabel[payment.method] ?? payment.method}
+                    {payment.reference ? ` · ${payment.reference}` : ""}
+                  </td>
+                  <td className="border-b border-neutral-300 py-2 pl-2 text-right font-medium">
+                    {currency.format(payment.amount)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      <footer className="mt-10 border-t border-neutral-400 pt-3 text-center text-xs text-neutral-600">
+        Dokumen ini dihasilkan dari sistem informasi billing. Tanda tangan dan stempel RS
+        berlaku sesuai kebijakan rumah sakit.
+      </footer>
+    </div>
+  );
+}
+
 function InvoiceDetail({
   invoice,
   paymentAmount,
@@ -2793,6 +3113,7 @@ function InvoiceDetail({
   setPaymentAmount,
   setPaymentMethod,
   onRecordPayment,
+  onCreateXenditPayment,
 }: {
   invoice: Invoice;
   paymentAmount: string;
@@ -2800,6 +3121,7 @@ function InvoiceDetail({
   setPaymentAmount: (value: string) => void;
   setPaymentMethod: (value: string) => void;
   onRecordPayment: (event: FormEvent<HTMLFormElement>) => Promise<void>;
+  onCreateXenditPayment: () => Promise<void>;
 }) {
   const remaining = Math.max(invoice.total - invoice.paid, 0);
   const paidPercent =
@@ -2815,16 +3137,28 @@ function InvoiceDetail({
       <div className="rounded-2xl border bg-muted/20 p-4">
         <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
           <div className="min-w-0">
-            <div className="mb-3 flex items-center gap-2">
-              <div
-                className={cn(
-                  "flex size-9 items-center justify-center rounded-lg",
-                  toneStyles.blue.icon,
-                )}
-              >
-                <ReceiptTextIcon aria-hidden="true" />
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div
+                  className={cn(
+                    "flex size-9 items-center justify-center rounded-lg",
+                    toneStyles.blue.icon,
+                  )}
+                >
+                  <ReceiptTextIcon aria-hidden="true" />
+                </div>
+                <StatusBadge status={invoice.status} />
               </div>
-              <StatusBadge status={invoice.status} />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="print:hidden"
+                onClick={() => window.print()}
+              >
+                <PrinterIcon data-icon="inline-start" aria-hidden="true" />
+                Cetak invoice
+              </Button>
             </div>
             <p className="text-sm text-muted-foreground">Invoice</p>
             <h2 className="truncate text-2xl font-semibold tracking-tight">
@@ -3000,6 +3334,23 @@ function InvoiceDetail({
             </FieldGroup>
           </form>
         )}
+
+        {invoice.status !== "paid" && (
+          <div className="mt-4 rounded-xl border bg-muted/20 p-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-sm font-medium">Payment gateway Xendit</p>
+                <p className="text-sm text-muted-foreground">
+                  Buat payment link untuk pembayaran online dan sinkronkan status lewat webhook.
+                </p>
+              </div>
+              <Button type="button" variant="outline" onClick={() => void onCreateXenditPayment()}>
+                <CreditCardIcon data-icon="inline-start" aria-hidden="true" />
+                Buat link bayar
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="rounded-2xl border p-4">
@@ -3042,6 +3393,8 @@ function InvoiceDetail({
           </div>
         )}
       </div>
+
+      <InvoicePrintSheet invoice={invoice} remaining={remaining} />
     </div>
   );
 }

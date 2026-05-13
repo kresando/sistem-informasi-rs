@@ -173,3 +173,29 @@
     @apply font-sans;
   }
 }
+
+/* Invoice: only #invoice-print-root is visible when printing (browser print / PDF) */
+@media print {
+  @page {
+    margin: 16mm;
+    size: a4;
+  }
+
+  body * {
+    visibility: hidden;
+  }
+
+  #invoice-print-root,
+  #invoice-print-root * {
+    visibility: visible;
+  }
+
+  #invoice-print-root {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    background: #fff;
+    color: #000;
+  }
+}
